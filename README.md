@@ -306,7 +306,7 @@ curl -s -X POST "https://api.trello.com/1/cards" \
 
 `.github/workflows/linear-to-issue.yml` works like the Jira/Trello import. It polls Linear for issues in the configured "Todo" state and, for each one, it:
 
-- creates a GitHub issue titled `[TEAM-123] <title>`, which starts the normal flow, 
+- creates a GitHub issue titled `[TEAM-123] <title>`, which starts the normal flow,
 - comments on the Linear issue with the issue link,
 - moves the Linear issue to your "In Progress" state.
 
@@ -344,6 +344,7 @@ curl -sS https://api.linear.app/graphql \
     '{query:"mutation($input:IssueCreateInput!){issueCreate(input:$input){success issue{identifier url}}}",variables:{input:{teamId:$teamId,title:$title,description:$description}}}')"
 ```
 
+The example creates the issue in your team's default state; if that isn't your configured "Todo" state, move it to "Todo" in Linear (or pass a `stateId`) before the importer picks it up.
 
 ## Acceptance tests
 
