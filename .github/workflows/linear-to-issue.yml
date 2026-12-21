@@ -39,23 +39,37 @@ jobs:
           printf '%s' "$teams" | grep -qE '^[A-Za-z][A-Za-z0-9]*(,[A-Za-z][A-Za-z0-9]*)*$' \
             || { echo "LINEAR_TEAM_KEYS must be a comma separated list of team keys"; exit 1; }
 
+          # No -f: Linear returns HTTP 400 with a JSON error body for GraphQL errors,
+          # and the checks below need that body to report the message.
           linear() {
-            curl -fsS --max-time 60 https://api.linear.app/graphql \
+            curl -sS --max-time 60 https://api.linear.app/graphql \
               -H 'Content-Type: application/json' \
               -H "Authorization: $LINEAR_API_KEY" \
               -d "$1"
           }
+          gql_error() {
+            printf '%s' "$1" | jq -r '.errors[0].message // empty' 2>/dev/null || echo "invalid JSON response"
+          }
 
           team_json=$(printf '%s' "$teams" | jq -Rsc 'split("\n")[0] | split(",") | map(select(length > 0))')
-          query='query($teamKeys:[String!],$state:String!){issues(filter:{team:{key:{in:$teamKeys}},state:{name:{eqIgnoreCase:$state}}},first:100,sort:{createdAt:{order:Ascending}}){nodes{id identifier title description url team{id key}}}}'
-          resp=$(linear "$(jq -n --arg q "$query" --argjson teamKeys "$team_json" --arg state "$LINEAR_TODO_STATE" '{query:$q,variables:{teamKeys:$teamKeys,state:$state}}')")
-          err=$(printf '%s' "$resp" | jq -r '.errors[0].message // empty' 2>/dev/null || echo "invalid JSON response")
-          [ -z "$err" ] || { echo "Linear API error: $err"; exit 1; }
+          # orderBy is Linear's public pagination order (newest first); the batch is sorted
+          # oldest first below. Tickets leave Todo once imported, so older ones are reached on later runs.
+          query='query($teamKeys:[String!],$state:String!){issues(filter:{team:{key:{in:$teamKeys}},state:{name:{eqIgnoreCase:$state}}},first:100,orderBy:createdAt){nodes{id identifier title description url createdAt team{id key}}}}'
+          resp=$(linear "$(jq -n --arg q "$query" --argjson teamKeys "$team_json" --arg state "$LINEAR_TODO_STATE" '{query:$q,variables:{teamKeys:$teamKeys,state:$state}}')") \
+            || { echo "::error::Could not reach the Linear API"; exit 1; }
+          err=$(gql_error "$resp")
+          [ -z "$err" ] || { echo "::error::Linear API error: $err"; exit 1; }
           printf '%s' "$resp" | jq -e '.data.issues.nodes | type == "array"' >/dev/null 2>&1 \
             || { echo "::error::Unexpected Linear API response (no issue list)"; exit 1; }
           printf '%s' "$resp" > "$RUNNER_TEMP/linear.json"
           count=$(jq '.data.issues.nodes | length' "$RUNNER_TEMP/linear.json")
           [ "$count" -gt 0 ] || echo "::notice::No '$LINEAR_TODO_STATE' issues found for teams $teams"
+
+          # In Progress state id per team, looked up once per run
+          declare -A state_ids=()
+          state_q='query($teamId:String!,$name:String!){team(id:$teamId){states(filter:{name:{eqIgnoreCase:$name}}){nodes{id name}}}}'
+          # GitHub rejects issue bodies over 65536 characters
+          max_desc=60000
 
           failed=0
           while read -r issue; do
@@ -67,11 +81,14 @@ jobs:
             # Strip comment openers so the description cannot spoof the linear-key marker
             description=$(jq -r '.description // ""' <<<"$issue")
             while [[ "$description" == *"<!--"* ]]; do description="${description//<!--/}"; done
+            if [ "${#description}" -gt "$max_desc" ]; then
+              description="${description:0:$max_desc}"$'\n\n'"_Description truncated; see the Linear issue for the full text._"
+            fi
             marker="linear-key: $key"
 
             # List instead of search: the search index lags, which would allow duplicates.
             # Known limit: only the 1000 most recent issues are checked for the marker.
-            existing=$(gh issue list --state all --limit 1000 --json number,title,body \
+            existing=$(gh issue list --state all --limit 1000 --json number,body \
               --jq "[.[] | select(.body | contains(\"<!-- $marker -->\"))][0].number // empty") \
               || { echo "::error::Could not check existing issues for $key"; failed=1; continue; }
             if [ -n "$existing" ]; then
@@ -83,35 +100,44 @@ jobs:
                 || { echo "::error::Could not create GitHub issue for $key"; failed=1; continue; }
               echo "Created $gh_url for $key"
               comment_q='mutation($issueId:String!,$body:String!){commentCreate(input:{issueId:$issueId,body:$body}){success}}'
-              comment=$(linear "$(jq -n --arg q "$comment_q" --arg issueId "$id" --arg body "GitHub issue created: $gh_url" '{query:$q,variables:{issueId:$issueId,body:$body}}')" || true)
-              cerr=$(printf '%s' "${comment:-}" | jq -r '.errors[0].message // empty' 2>/dev/null || true)
-              [ -z "$cerr" ] || echo "::warning::Could not comment on $key: $cerr"
+              if comment=$(linear "$(jq -n --arg q "$comment_q" --arg issueId "$id" --arg body "GitHub issue created: $gh_url" '{query:$q,variables:{issueId:$issueId,body:$body}}')"); then
+                cerr=$(gql_error "$comment")
+                cok=$(printf '%s' "$comment" | jq -r '.data.commentCreate.success // false' 2>/dev/null || echo "false")
+                if [ -n "$cerr" ] || [ "$cok" != "true" ]; then
+                  echo "::warning::Could not comment on $key${cerr:+: $cerr}"
+                fi
+              else
+                echo "::warning::Could not comment on $key: Linear API unreachable"
+              fi
             fi
 
             # Move the issue out of the to-do state so it is not pulled again
-            state_q='query($teamId:String!,$name:String!){team(id:$teamId){states(filter:{name:{eqIgnoreCase:$name}}){nodes{id name}}}}'
-            state_resp=$(linear "$(jq -n --arg q "$state_q" --arg teamId "$team_id" --arg name "$LINEAR_IN_PROGRESS_STATE" '{query:$q,variables:{teamId:$teamId,name:$name}}')") \
-              || { echo "::error::Could not look up states for $key"; failed=1; continue; }
-            serr=$(printf '%s' "${state_resp:-}" | jq -r '.errors[0].message // empty' 2>/dev/null || echo "invalid JSON response")
-            if [ -n "$serr" ]; then
-              echo "::error::Could not look up states for $key: $serr"
-              failed=1
-              continue
-            fi
-            state_id=$(printf '%s' "${state_resp:-}" | jq -r '.data.team.states.nodes[0].id // empty' 2>/dev/null || true)
+            state_id="${state_ids[$team_id]:-}"
             if [ -z "$state_id" ]; then
-              echo "::error::No '$LINEAR_IN_PROGRESS_STATE' state available for $key"
-              failed=1
-              continue
+              state_resp=$(linear "$(jq -n --arg q "$state_q" --arg teamId "$team_id" --arg name "$LINEAR_IN_PROGRESS_STATE" '{query:$q,variables:{teamId:$teamId,name:$name}}')") \
+                || { echo "::error::Could not look up states for $key"; failed=1; continue; }
+              serr=$(gql_error "$state_resp")
+              if [ -n "$serr" ]; then
+                echo "::error::Could not look up states for $key: $serr"
+                failed=1
+                continue
+              fi
+              state_id=$(printf '%s' "$state_resp" | jq -r '.data.team.states.nodes[0].id // empty' 2>/dev/null || true)
+              if [ -z "$state_id" ]; then
+                echo "::error::No '$LINEAR_IN_PROGRESS_STATE' state available for $key"
+                failed=1
+                continue
+              fi
+              state_ids[$team_id]="$state_id"
             fi
             move_q='mutation($id:String!,$stateId:String!){issueUpdate(id:$id,input:{stateId:$stateId}){success}}'
             move=$(linear "$(jq -n --arg q "$move_q" --arg id "$id" --arg stateId "$state_id" '{query:$q,variables:{id:$id,stateId:$stateId}}')") \
               || { echo "::error::Could not transition $key"; failed=1; continue; }
-            merr=$(printf '%s' "${move:-}" | jq -r '.errors[0].message // empty' 2>/dev/null || true)
-            ok=$(printf '%s' "${move:-}" | jq -r '.data.issueUpdate.success // false' 2>/dev/null || echo "false")
+            merr=$(gql_error "$move")
+            ok=$(printf '%s' "$move" | jq -r '.data.issueUpdate.success // false' 2>/dev/null || echo "false")
             if [ -n "$merr" ] || [ "$ok" != "true" ]; then
               echo "::error::Could not transition $key${merr:+: $merr}"
               failed=1
             fi
-          done < <(jq -c '.data.issues.nodes[]' "$RUNNER_TEMP/linear.json")
+          done < <(jq -c '.data.issues.nodes | sort_by(.createdAt) | .[]' "$RUNNER_TEMP/linear.json")
           exit "$failed"
